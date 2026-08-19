@@ -152,17 +152,108 @@ robot/
   button.py                 # debounced GPIO read for the manual trigger
   camera.py                   # onboard USB webcam capture
   ball_detector.py              # HSV optic-yellow threshold -> bearing/size servo signal
-  person_detector.py              # lightweight NN (person class) -> bearing/size per detection
-  post_detector.py                  # HSV white-band threshold -> net post bearing/size
-  controller.py                       # generic visual-servo steering, reused across all three targets
-  point_state.py                        # rally state machine (§5)
-  main.py                                 # main loop
+  rf_detr_ball_detector.py        # trained RF-DETR model via Roboflow Inference -> normalized bearing/size (§8)
+  person_detector.py                # lightweight NN (person class) -> bearing/size per detection
+  post_detector.py                    # HSV white-band threshold -> net post bearing/size
+  controller.py                         # generic visual-servo steering (pixel- and normalized-input variants)
+  point_state.py                          # rally state machine (§5)
+  main.py                                   # main loop
 
 shared/
   protocol.py              # states, GPIO pin map, HSV ranges, servo/scan tuning constants
 ```
 
-## 8. Open questions / next steps
+## 8. Training and deploying a custom ball detector (RF-DETR)
+
+### Why move beyond HSV
+The HSV threshold detector (§2, `ball_detector.py`) works at close range but
+proved unreliable in real testing: false positives on other yellow-ish
+objects in frame (a Dyson air purifier, tree foliage), and a real risk of
+misses at the far corner of a half-court, where the ball's apparent
+diameter is only ~4-5px (see `MIN_CONTOUR_AREA_PX` in `shared/protocol.py`).
+Rather than continuing to hand-tune HSV bounds and circularity heuristics,
+the more robust fix is a small object detector trained specifically on
+tennis balls under this robot's actual operating conditions.
+
+### Building the training dataset
+1. **Capture** (`capture_training_data.py`) - raw frames from the robot's
+   own camera, indoors and outdoors, at a range of distances, to match real
+   deployment conditions rather than a generic public tennis-ball dataset.
+2. **Labeling** - two approaches were tried:
+   - **Auto-labeling** (`prelabel_training_data.py`), using the existing
+     HSV detector to propose boxes. Got the precision/recall tradeoff wrong
+     both directions: loose thresholds produced ~49 false-positive boxes
+     per image; thresholds tight enough to fix that also missed genuine
+     distant balls.
+   - **Manual click-labeling** (`click_label.py`) - clicking the ball's
+     location by hand per image. Slower, but ground-truth-accurate, and
+     what the final 126-image dataset actually used.
+3. **Review tools** (`inspect_candidates.py`, `visualize_labels.py`) -
+   sanity-check labeled boxes against the source images before upload,
+   since a systematically wrong dataset trains a systematically wrong
+   model.
+4. **Upload** (`prepare_roboflow_upload.py`) - converts the labeled set
+   into the folder/annotation format Roboflow's upload expects (YOLO-format
+   labels + `data.yaml`).
+
+### Roboflow: training and the Workflow
+The labeled dataset (126 images, ~6100 boxes) was uploaded to a Roboflow
+project and trained there as an **RF-DETR Small** model - a real-time
+DETR-based detector, well suited to a single-class ("tennis ball") problem
+on modest hardware. Training itself runs on Roboflow's infrastructure, not
+the Jetson - the Jetson's role is inference only.
+
+On top of the trained model, a Roboflow **Workflow**
+(`robot-tennis-ball-targeting-...`) wraps the raw model output into exactly
+what the robot's steering needs, computed server-side rather than in
+`robot/`:
+- `has_target` - whether any ball was detected in this frame
+- `target.horizontal_error` - -1 (far left) .. +1 (far right), replacing
+  raw pixel coordinates
+- `target.area_ratio` - detected box area as a fraction of frame area,
+  growing as the robot approaches (replaces a pixel-radius "close enough"
+  measurement)
+- `target.confidence`
+
+This normalization is why `robot/rf_detr_ball_detector.py` returns a
+different shape (`NormalizedBallTarget`) than the HSV detector's
+pixel-based `BallDetection`, and why a dedicated `normalized_servo_drive()`
+exists in `controller.py` alongside the original `visual_servo_drive()`.
+
+### Running inference on the Jetson
+The model is served locally via **Roboflow Inference**, Roboflow's own
+Docker-based inference server (`inference server start`, listening on
+`localhost:9001`) - not the native in-process `InferencePipeline`. Both
+were tried; the Docker path won:
+- The Docker container ships a Jetson-matched, CUDA-accelerated ONNX
+  Runtime build. GPU engagement was confirmed via `tegrastats`
+  (`GR3D_FREQ` spikes during inference) once
+  `ONNXRUNTIME_EXECUTION_PROVIDERS='[CUDAExecutionProvider]'` was set at
+  container start.
+- The native `InferencePipeline` path, by contrast, pulls in a PyTorch
+  build with no CUDA support for the Orin's compute capability (8.7) - it
+  silently falls back to CPU regardless of environment variables, and
+  measured meaningfully slower (~1.7fps vs ~3.3fps) as a result.
+
+`robot/rf_detr_ball_detector.py` calls the running container over HTTP
+(`InferenceHTTPClient.run_workflow()`) on-demand, only when the current
+state (`SCAN_FOR_BALL`/`CHASE_BALL`/`COLLECT`) actually needs a fresh
+detection - not continuously in the background.
+
+**Measured performance**: ~3.3fps via the Docker/HTTP path - well under
+the ~15fps that would let it run at the same rate as the rest of the
+control loop (`CONTROL_LOOP_HZ`), but accepted as sufficient since
+`CHASE_BALL` targets a slow-moving/stationary object rather than something
+needing tight real-time tracking (see the widened
+`BALL_LOST_TARGET_TIMEOUT_S` in `shared/protocol.py`, tuned specifically
+around this round-trip latency). The Jetson's GPU clock is also locked at
+this board's documented stock ceiling (635MHz) rather than the
+~1020-1050MHz an official "Super Mode" firmware upgrade would unlock;
+that upgrade needs a nontrivial QSPI firmware update and possibly a full
+JetPack reflash, and was deliberately not pursued given the modest,
+uncertain payoff relative to the risk and effort.
+
+## 9. Open questions / next steps
 
 - Confirm the Rover's JSON protocol exposes IMU/odometry feedback (a
   status/query command) - if so, it could replace the elapsed-time heading
