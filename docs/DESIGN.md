@@ -42,7 +42,7 @@ trip has a natural, visually-findable landmark to aim at:
 
 | Leg | Target | How it's found |
 |---|---|---|
-| Fetch the ball | the ball | HSV color threshold (optic yellow) |
+| Fetch the ball | the ball | trained RF-DETR model, served via Roboflow Inference (§8) - HSV color threshold (optic yellow) was the original approach, kept as `ball_detector.py` but no longer what `main.py` runs |
 | Deliver it | nearest person | lightweight object detector (person class) |
 | Return home | nearest net post | HSV white threshold on the net's top band |
 
@@ -71,9 +71,13 @@ approximate:
 - **Body:** Waveshare Wave Rover. Its onboard ESP32 ("General Driver for
   Robots") already handles motor PID, IMU, and low-level motion - the
   Jetson talks to it, it doesn't replace it.
-- **Brain:** NVIDIA Jetson Orin Nano, JetPack 6.2.1, running at the 7W
-  power mode (classical CV + a small object detector don't need the 15W
-  headroom; revisit if profiling says otherwise).
+- **Brain:** NVIDIA Jetson Orin Nano, JetPack 7.2 (L4T R39.2), running at
+  the 15W/MAXN power mode
+  (`nvpmodel -m 0` + `jetson_clocks`, reapplied on every boot - it doesn't
+  persist across reboots on its own). Originally planned to run at 7W
+  since classical CV didn't need the headroom, but the RF-DETR model (§8)
+  benefits from the GPU clock margin 15W allows, even capped at this
+  board's stock ~635MHz ceiling (see §8's note on "Super Mode").
 - **Ball scooper:** MELIFE TT motor gearbox + rubber/foam rollers, driven
   by its own small motor driver board (not part of the Rover's own
   drivetrain), controlled from Jetson GPIO.
@@ -81,11 +85,20 @@ approximate:
   Deliberately no networking involved in triggering a fetch.
 - **Camera:** one USB webcam, mast-mounted for the best practical sightline
   while the robot is parked and rotating in place.
-- **Power:** Ryobi 18V battery via a power-tool-battery adapter dock, Wago
-  221 lever nuts for tool-free distribution, two buck converters
-  (18V→12V for the Rover/scooper driver, 12V→5V for the Jetson). The 5V
-  stage needs to be rated for the Jetson's *peak* current draw, not just
-  its average, to avoid brownout resets under load.
+- **Power (target field design, not yet built):** Ryobi 18V battery via a
+  power-tool-battery adapter dock, Wago 221 lever nuts for tool-free
+  distribution, two buck converters (18V→12V for the Rover/scooper driver,
+  12V→5V for the Jetson). The 5V stage needs to be rated for the Jetson's
+  *peak* current draw, not just its average, to avoid brownout resets under
+  load.
+- **Power (current bench testing):** Jetson on wall-outlet power; the
+  Rover runs on its own separate battery, as it does under phone/app
+  control too. The two are only ever connected via the USB serial cable
+  (§4) - not through the Waveshare adapter board, which is what caused the
+  dual-power-source smoke incident early in this build. A portable
+  power bank for the Jetson is the likely next step once testing moves off
+  a wall outlet, ahead of committing to the full buck-converter chain
+  above.
 
 ## 4. Communication with the Rover
 

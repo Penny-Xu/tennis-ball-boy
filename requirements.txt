@@ -1,4 +1,4 @@
-# Install on the Jetson Orin Nano (JetPack 6.2.1)
+# Install on the Jetson Orin Nano (JetPack 7.2, L4T R39.2)
 opencv-contrib-python>=4.9
 numpy>=1.26
 pyserial>=3.5
