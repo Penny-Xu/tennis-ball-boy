@@ -1,0 +1,13 @@
+__pycache__/
+*.pyc
+.venv/
+venv/
+*.pt
+.DS_Store
+
+# Training data / debug captures - large binary files, not source
+training_images/
+my_dataset/
+*.jpg
+*.jpeg
+*.png

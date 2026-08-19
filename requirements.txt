@@ -1,0 +1,6 @@
+# Install on the Jetson Orin Nano (JetPack 6.2.1)
+opencv-contrib-python>=4.9
+numpy>=1.26
+pyserial>=3.5
+Jetson.GPIO>=2.1
+ultralytics>=8.2   # YOLOv8n person detection - pulls in torch/torchvision
