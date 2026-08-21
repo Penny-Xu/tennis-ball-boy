@@ -253,21 +253,63 @@ were tried; the Docker path won:
 state (`SCAN_FOR_BALL`/`CHASE_BALL`/`COLLECT`) actually needs a fresh
 detection - not continuously in the background.
 
-**Measured performance**: ~3.3fps via the Docker/HTTP path - well under
-the ~15fps that would let it run at the same rate as the rest of the
-control loop (`CONTROL_LOOP_HZ`), but accepted as sufficient since
-`CHASE_BALL` targets a slow-moving/stationary object rather than something
-needing tight real-time tracking (see the widened
-`BALL_LOST_TARGET_TIMEOUT_S` in `shared/protocol.py`, tuned specifically
-around this round-trip latency). The Jetson's GPU clock is also locked at
-this board's documented stock ceiling (635MHz) rather than the
-~1020-1050MHz an official "Super Mode" firmware upgrade would unlock;
-that upgrade needs a nontrivial QSPI firmware update and possibly a full
-JetPack reflash, and was deliberately not pursued given the modest,
-uncertain payoff relative to the risk and effort.
+**Measured performance**: ~5fps via the Docker/HTTP path as of the
+2026-08-21 measurement (0.20s/call; an earlier measurement got ~3.3fps,
+possibly a slower cached image - Roboflow's `:latest` tag isn't pinned, so
+this can drift between sessions). Well under the ~15fps that would let it
+run at the same rate as the rest of the control loop (`CONTROL_LOOP_HZ`),
+but accepted as sufficient since `CHASE_BALL` targets a slow-moving/
+stationary object rather than something needing tight real-time tracking
+(see the widened `BALL_LOST_TARGET_TIMEOUT_S` in `shared/protocol.py`,
+tuned specifically around this round-trip latency).
+
+GPU engagement was re-verified decisively on 2026-08-21, since
+`tegrastats` alone was ambiguous (`GR3D_FREQ` sat at 0% almost the entire
+time, with only a rare brief spike) - directly loading the cached model
+inside the container and checking `session.get_providers()` confirmed
+`CUDAExecutionProvider` genuinely initializes and is the active provider,
+not a silent fallback to CPU. The low `tegrastats` reading is because the
+actual GPU compute portion of each request is a brief burst (confirmed via
+a `GR3D_FREQ` spike to 98%) inside a much longer CPU-bound request - JPEG
+encode of the 1920x1080 frame client-side, decode server-side, and
+Workflow orchestration all happen on CPU and appear to dominate the
+~0.20s round-trip, not the model's GPU compute time itself. This is why
+the Jetson's GPU clock being locked at this board's stock ceiling (635MHz,
+rather than the ~1020-1050MHz an official "Super Mode" firmware upgrade
+would unlock) was correctly judged not worth pursuing: GPU clock speed
+isn't the bottleneck here regardless.
+
+**Resize experiment** (`test_resize_fps.py`, 2026-08-21): confirms the
+overhead theory above - shrinking the frame before sending it cuts
+round-trip time substantially, with confidence holding steady on the one
+test frame used:
+
+| Width | Round-trip | ~fps | Confidence |
+|---|---|---|---|
+| 1920px (full) | 0.181s | 5.5 | 0.765 |
+| 960px | 0.103s | 9.7 | 0.762 |
+| 640px | 0.087s | 11.5 | 0.777 |
+
+960px roughly halves round-trip time for effectively no confidence cost
+here, and 640px more than doubles fps versus full resolution. **Caveat**:
+this only tested one frame, at whatever distance the ball happened to be
+at the time - it doesn't confirm a small/distant ball (the far-corner
+case that was the original reason the HSV detector stayed at full
+resolution, see §3's camera notes and `MIN_CONTOUR_AREA_PX`) stays
+detectable once downsized. **Decision: keeping full 1920x1080 resolution
+for now** - ~5fps is already accepted as sufficient (see above), so this
+is documented as a lever to pull later if a future need calls for more
+fps, not something adopted today.
 
 ## 9. Open questions / next steps
 
+- **Performance lever, not yet needed**: downsize the frame before
+  sending to the RF-DETR detector (960px cuts round-trip roughly in half,
+  640px more than doubles fps - see the resize experiment above) if a
+  future requirement needs more than the current ~5fps. Requires
+  validating detection still holds at the far corner of a half-court
+  before adopting, since that's the case a smaller frame is most likely
+  to hurt.
 - Confirm the Rover's JSON protocol exposes IMU/odometry feedback (a
   status/query command) - if so, it could replace the elapsed-time heading
   proxy in §6 with something more accurate, for free, no new hardware.
